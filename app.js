@@ -144,7 +144,7 @@ async function openReceipt(id) {
 }
 
 // ---------- state ----------
-const st = { user: null, entries: [], goals: {}, view: 'home', year: new Date().getFullYear(), month: null, form: null, listYear: new Date().getFullYear(), listMonth: null };
+const st = { src: null, user: null, entries: [], goals: {}, view: 'home', year: new Date().getFullYear(), month: null, form: null, listYear: new Date().getFullYear(), listMonth: null };
 
 const yearOf = (e) => Number(e.date.slice(0, 4));
 const monthOf = (e) => Number(e.date.slice(5, 7)) - 1;
@@ -179,6 +179,46 @@ function entryRow(e) {
   </button>`;
 }
 
+
+// ---------- source filter & donut ----------
+const SRC_COLORS = ['#24418F', '#EE8A3C', '#A9C5F5', '#0F766E', '#F2C14E', '#8A94A6'];
+function srcTotals(list) { const m = {}; list.forEach((e) => { m[e.source] = (m[e.source] || 0) + (Number(e.usd) || 0); }); return Object.entries(m).sort((a, b) => b[1] - a[1]); }
+const bySrc = (list) => st.src ? list.filter((e) => e.source === st.src) : list;
+function srcChips(list) {
+  const names = srcTotals(list).map(([n]) => n);
+  if (st.src) { const i = names.indexOf(st.src); if (i >= 0) names.splice(i, 1); names.unshift(st.src); }
+  return `<div class="pills">${[['', 'Все источники']].concat(names.map((n) => [n, n])).map(([v, l]) => `<button type="button" class="pill ${(st.src || '') === v ? 'on' : ''}" data-srcf="${esc(v)}">${esc(l)}</button>`).join('')}</div>`;
+}
+function topSegments(list) {
+  const t = srcTotals(list); const top = t.slice(0, 5); const rest = t.slice(5).reduce((a, [, v]) => a + v, 0);
+  const segs = top.map(([n, v], i) => ({ label: n, value: v, color: SRC_COLORS[i] }));
+  if (rest > 0) segs.push({ label: 'Остальные', value: rest, color: SRC_COLORS[5] });
+  return segs;
+}
+function donut(segs, big, small) {
+  const R = 70, C = 2 * Math.PI * R, tot = segs.reduce((a, s) => a + s.value, 0) || 1; let off = 0;
+  const arcs = segs.filter((s) => s.value > 0).map((s) => { const len = s.value / tot * C; const a = `<circle cx="90" cy="90" r="${R}" fill="none" stroke="${s.color}" stroke-width="22" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}" transform="rotate(-90 90 90)"/>`; off += len; return a; }).join('');
+  return `<div class="ring" style="width:180px;height:180px"><svg width="180" height="180" viewBox="0 0 180 180" aria-hidden="true"><circle cx="90" cy="90" r="${R}" fill="none" stroke="#E6E9F0" stroke-width="22"/>${arcs}</svg>
+    <div class="c"><div class="num" style="font-size:26px">${big}</div><div class="muted" style="text-align:center;max-width:110px">${small}</div></div></div>`;
+}
+function legend(segs, total) {
+  return segs.map((s) => `<button type="button" class="row between" data-srcf="${s.label === 'Остальные' ? '' : esc(s.label)}" style="width:100%;font-size:14px;min-height:36px"><span class="row" style="gap:8px"><span class="dot" style="background:${s.color}"></span>${esc(s.label)}</span><span style="font-weight:600">$ ${fmt(s.value)} · ${total ? Math.round(s.value / total * 100) : 0}%</span></button>`).join('');
+}
+function srcCard(ye) {
+  const total = sum(ye);
+  if (st.src) {
+    const part = ye.filter((e) => e.source === st.src), v = sum(part), share = total ? v / total : 0;
+    const rub = rubSum(part); if (rub.missing) setTimeout(fillRates, 0);
+    const segs = [{ label: st.src, value: v, color: SRC_COLORS[0] }, { label: 'Остальные', value: Math.max(0, total - v), color: '#E6E9F0' }];
+    return `${donut(segs, Math.round(share * 100) + '%', 'от всех доходов за ' + st.year)}
+      <div class="grid2"><div class="stat"><div class="muted" style="font-size:12px">${esc(st.src)}, в долларах</div><div class="num">$ ${fmt(v)}</div></div>
+        <div class="stat"><div class="muted" style="font-size:12px">${esc(st.src)}, в рублях</div><div class="num">${rub.missing && !rub.t ? 'считаю…' : (rub.missing ? '≈ ' : '') + fmt(rub.t) + ' ₽'}</div></div></div>
+      <div class="muted">${part.length} записей · всего за год $ ${fmt(total)}</div>`;
+  }
+  const segs = topSegments(ye);
+  return segs.length ? `${donut(segs, '$ ' + fmt(total), 'всего за ' + st.year)}<div>${legend(segs, total)}</div>` : '<div class="empty">Нет данных</div>';
+}
+
 // ---------- screens ----------
 function renderHome() {
   const y = st.year;
@@ -187,7 +227,7 @@ function renderHome() {
   const rub = rubSum(ye); if (rub.missing) setTimeout(fillRates, 0);
   const C = 2 * Math.PI * 80;
   const byP = PEOPLE.map((p) => sum(ye.filter((e) => e.who === p)));
-  const recent = sortedEntries(st.entries).slice(0, 5);
+  const recent = sortedEntries(bySrc(st.entries)).slice(0, 5);
   return `<div class="screen">
     <div class="row between"><div><div class="muted">Привет, ${esc(st.user.name)}</div><h1>Доходы семьи</h1></div>
       <select aria-label="Год" data-year class="pill" style="border:none">${years().map((v) => `<option ${v === y ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -201,9 +241,10 @@ function renderHome() {
         <div class="stat"><div class="muted" style="font-size:12px">Заработано в рублях</div><div class="num">${rub.missing && !rub.t ? 'считаю…' : (rub.missing ? '≈ ' : '') + fmt(rub.t) + ' ₽'}</div></div></div>
       <div class="stat"><div class="muted" style="font-size:12px">Осталось до цели</div><div class="num">$ ${fmt(Math.max(0, goal - total))}</div></div>
     </div>
+    <div class="card" style="display:flex;flex-direction:column;gap:12px"><div class="muted">Сколько заработали по источникам</div>${srcChips(ye)}${srcCard(ye)}</div>
     <div class="grid3">${PEOPLE.map((p, i) => `<div class="person"><div class="dot" style="background:${COLORS[p]}"></div><div class="muted" style="font-size:12px">${p}</div><div class="num" style="font-size:15px">$ ${fmt(byP[i])}</div></div>`).join('')}</div>
     <div class="card" style="padding:8px 16px">
-      <div class="row between"><div class="muted">Последние записи</div><button type="button" class="link" data-go="list">Все записи</button></div>
+      <div class="row between"><div class="muted">Последние записи${st.src ? ': ' + esc(st.src) : ''}</div><button type="button" class="link" data-go="list">Все записи</button></div>
       ${recent.length ? recent.map(entryRow).join('') : '<div class="empty">Пока нет записей. Нажмите «+» внизу.</div>'}
     </div>
   </div>`;
@@ -211,20 +252,23 @@ function renderHome() {
 
 function renderStats() {
   const y = st.year;
-  const ye = st.entries.filter((e) => yearOf(e) === y);
+  const yAll = st.entries.filter((e) => yearOf(e) === y);
+  const ye = bySrc(yAll);
   const months = M_SHORT.map((_, i) => PEOPLE.map((p) => sum(ye.filter((e) => monthOf(e) === i && e.who === p))));
   const max = Math.max(1, ...months.map((m) => m[0] + m[1] + m[2]));
   const sel = st.month === null ? ye : ye.filter((e) => monthOf(e) === st.month);
   const per = PEOPLE.map((p) => sum(sel.filter((e) => e.who === p)));
   const pt = per[0] + per[1] + per[2];
-  const srcMap = {}; sel.forEach((e) => { srcMap[e.source] = (srcMap[e.source] || 0) + (Number(e.usd) || 0); });
-  const srcs = Object.entries(srcMap).sort((a, b) => b[1] - a[1]);
+  const selAll = st.month === null ? yAll : yAll.filter((e) => monthOf(e) === st.month);
+  const segs = topSegments(selAll), selTotal = sum(selAll);
+  const srcs = srcTotals(selAll);
   const h = (v) => Math.round(v / max * 150);
   return `<div class="screen">
     <h1>Статистика</h1>
     <div class="pills">${years().map((v) => `<button type="button" class="pill ${v === y ? 'on' : ''}" data-setyear="${v}">${v}</button>`).join('')}</div>
+    ${srcChips(yAll)}
     <div class="card">
-      <div class="row between" style="align-items:baseline"><div class="muted">${st.month === null ? 'Весь ' + y + ' год' : M_FULL[st.month] + ' ' + y}</div><div class="num" style="font-size:22px">$ ${fmt(pt)}</div></div>
+      <div class="row between" style="align-items:baseline"><div class="muted">${st.src ? esc(st.src) + ' · ' : ''}${st.month === null ? 'Весь ' + y + ' год' : M_FULL[st.month] + ' ' + y}</div><div class="num" style="font-size:22px">$ ${fmt(pt)}</div></div>
       <div class="bars">${months.map((m, i) => `<button type="button" class="bar ${st.month !== null && st.month !== i ? 'dim' : ''}" data-month="${i}" aria-label="${M_FULL[i]}: $ ${fmt(m[0] + m[1] + m[2])}">
         <div style="height:${h(m[2])}px;background:${COLORS['Совместный']}"></div><div style="height:${h(m[1])}px;background:${COLORS['Коля']}"></div><div style="height:${h(m[0])}px;background:${COLORS['Нелли']}"></div></button>`).join('')}</div>
       <div class="blabels">${M_SHORT.map((m) => `<div>${m}</div>`).join('')}</div>
@@ -234,8 +278,8 @@ function renderStats() {
       ${PEOPLE.map((p, i) => `<div style="display:flex;flex-direction:column;gap:6px"><div class="row between" style="font-size:14px"><div class="row" style="gap:8px"><div class="dot" style="background:${COLORS[p]}"></div>${p}</div><div style="font-weight:600">$ ${fmt(per[i])} · ${pt ? Math.round(per[i] / pt * 100) : 0}%</div></div>
         <div class="track"><div style="width:${pt ? (per[i] / pt * 100).toFixed(1) : 0}%;background:${COLORS[p]}"></div></div></div>`).join('')}
     </div>
-    <div class="card" style="display:flex;flex-direction:column;gap:10px"><div class="muted">По источникам</div>
-      ${srcs.length ? srcs.map(([s, v]) => `<div class="row between" style="font-size:14px"><div>${esc(s)}</div><div style="font-weight:600">$ ${fmt(v)}</div></div>`).join('') : '<div class="empty">Нет данных за этот период</div>'}
+    <div class="card" style="display:flex;flex-direction:column;gap:10px"><div class="muted">По источникам (нажмите, чтобы выбрать)</div>
+      ${srcs.length ? donut(segs, '$ ' + fmt(selTotal), st.month === null ? 'за ' + y + ' год' : 'за ' + M_FULL[st.month]) + srcs.map(([n, v]) => `<button type="button" data-srcf="${esc(n)}" style="width:100%;display:flex;flex-direction:column;gap:6px;text-align:left;padding:4px 0"><span class="row between" style="font-size:14px;width:100%"><span style="font-weight:${st.src === n ? 700 : 400}">${esc(n)}</span><span style="font-weight:600">$ ${fmt(v)} · ${selTotal ? Math.round(v / selTotal * 100) : 0}%</span></span><span class="track" style="width:100%"><span style="display:block;height:8px;border-radius:999px;width:${selTotal ? (v / selTotal * 100).toFixed(1) : 0}%;background:${st.src === n ? '#EE8A3C' : '#24418F'}"></span></span></button>`).join('') : '<div class="empty">Нет данных за этот период</div>'}
     </div>
   </div>`;
 }
@@ -244,6 +288,8 @@ function renderList() {
   const y = st.listYear;
   let list = st.entries.filter((e) => yearOf(e) === y);
   if (st.listMonth !== null) list = list.filter((e) => monthOf(e) === st.listMonth);
+  const allSrc = srcTotals(st.entries).map(([n]) => n);
+  list = bySrc(list);
   list = sortedEntries(list);
   return `<div class="screen">
     <div class="row between"><h1>Все записи</h1><button type="button" class="link" data-go="home">Назад</button></div>
@@ -251,6 +297,7 @@ function renderList() {
       <select aria-label="Год" data-listyear class="pill" style="border:none">${years().map((v) => `<option ${v === y ? 'selected' : ''}>${v}</option>`).join('')}</select>
       <select aria-label="Месяц" data-listmonth class="pill" style="border:none;flex:1"><option value="">Все месяцы</option>${M_FULL.map((m, i) => `<option value="${i}" ${st.listMonth === i ? 'selected' : ''}>${m}</option>`).join('')}</select>
     </div>
+    <select aria-label="Источник" data-listsrc class="pill" style="border:none;width:100%"><option value="">Все источники</option>${allSrc.map((n) => `<option ${st.src === n ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
     <div class="muted">${list.length} записей · $ ${fmt(sum(list))}</div>
     <label class="attach">Импорт из Excel (таблица доходов)<input type="file" accept=".xlsx,.xls" data-import></label>
     <div class="card" style="padding:4px 16px">${list.length ? list.map(entryRow).join('') : '<div class="empty">Записей нет</div>'}</div>
@@ -397,6 +444,7 @@ document.addEventListener('click', async (ev) => {
   else if (d.delete !== undefined) { if (window.confirm('Удалить эту запись?')) { await store.remove(st.form.id); st.form = null; st.view = 'home'; render(); toast('Запись удалена'); } }
   else if (d.delreceipt !== undefined) { st.form.receipt = null; st.form.receiptRemoved = true; render(); }
   else if (d.showreceipt !== undefined) openReceipt(st.form.id);
+  else if (d.srcf !== undefined) { st.src = d.srcf || null; render(); }
   else if (d.setyear) { st.year = Number(d.setyear); st.month = null; render(); }
   else if (d.month !== undefined) { const m = Number(d.month); st.month = st.month === m ? null : m; render(); }
   else if (d.goal !== undefined) {
@@ -415,6 +463,7 @@ document.addEventListener('change', async (ev) => {
   else if (t.dataset.f === 'source' && st.form) render();
   else if (t.dataset.year !== undefined) { st.year = Number(t.value); render(); }
   else if (t.dataset.listyear !== undefined) { st.listYear = Number(t.value); render(); }
+  else if (t.dataset.listsrc !== undefined) { st.src = t.value || null; render(); }
   else if (t.dataset.listmonth !== undefined) { st.listMonth = t.value === '' ? null : Number(t.value); render(); }
   else if (t.dataset.import !== undefined && t.files[0]) { importExcel(t.files[0]); t.value = ''; }
   else if (t.dataset.file !== undefined && t.files[0]) {
