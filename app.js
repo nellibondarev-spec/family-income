@@ -75,6 +75,7 @@ async function makeStore() {
       async add(e) { const all = L('entries', []); const id = 'd' + Date.now(); all.push({ ...e, id }); S('entries', all); emit(); return id; },
       async update(id, e) { S('entries', L('entries', []).map((x) => x.id === id ? { ...x, ...e, id } : x)); emit(); },
       async remove(id) { S('entries', L('entries', []).filter((x) => x.id !== id)); localStorage.removeItem('demo_r_' + id); emit(); },
+      async putMany(list) { const all = L('entries', []).filter((x) => !list.some((n) => n.id === x.id)); S('entries', all.concat(list)); emit(); },
       async saveReceipt(id, r) { try { localStorage.setItem('demo_r_' + id, JSON.stringify(r)); } catch (e) { throw new Error('В демо-режиме места мало, файл не сохранён'); } },
       async getReceipt(id) { return JSON.parse(localStorage.getItem('demo_r_' + id) || 'null'); },
       async deleteReceipt(id) { localStorage.removeItem('demo_r_' + id); },
@@ -102,6 +103,7 @@ async function makeStore() {
     },
     async add(e) { const r = await F.addDoc(entriesCol, { ...clean(e), createdAt: F.serverTimestamp() }); return r.id; },
     update: (id, e) => F.updateDoc(F.doc(db, 'entries', id), clean(e)),
+    async putMany(list) { for (let i = 0; i < list.length; i += 400) { const b = F.writeBatch(db); list.slice(i, i + 400).forEach((e) => b.set(F.doc(db, 'entries', e.id), clean(e))); await b.commit(); } },
     async remove(id) { await F.deleteDoc(F.doc(db, 'entries', id)); await F.deleteDoc(F.doc(db, 'receipts', id)); },
     saveReceipt: (id, r) => F.setDoc(F.doc(db, 'receipts', id), r),
     async getReceipt(id) { const d = await F.getDoc(F.doc(db, 'receipts', id)); return d.exists() ? d.data() : null; },
@@ -231,6 +233,7 @@ function renderList() {
       <select aria-label="Месяц" data-listmonth class="pill" style="border:none;flex:1"><option value="">Все месяцы</option>${M_FULL.map((m, i) => `<option value="${i}" ${st.listMonth === i ? 'selected' : ''}>${m}</option>`).join('')}</select>
     </div>
     <div class="muted">${list.length} записей · $ ${fmt(sum(list))}</div>
+    <label class="attach">Импорт из Excel (таблица доходов)<input type="file" accept=".xlsx,.xls" data-import></label>
     <div class="card" style="padding:4px 16px">${list.length ? list.map(entryRow).join('') : '<div class="empty">Записей нет</div>'}</div>
   </div>`;
 }
@@ -326,6 +329,38 @@ async function saveForm() {
   } catch (e) { f.saving = false; render(); toast('Ошибка: ' + (e.message || 'не удалось сохранить'), 4000); }
 }
 
+// ---------- import from Excel ----------
+// Формат таблицы: №, Дата, Чей доход, Источник, Детализация, Сумма Р., Эквивалент $, Сумма $.
+async function importExcel(file) {
+  try {
+    toast('Читаю таблицу…', 3000);
+    const XLSX = await import('https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs');
+    const wb = XLSX.read(await file.arrayBuffer());
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true });
+    const out = [];
+    for (const r of rows) {
+      const [n, d, who, src, det, rub, eq, usd] = r;
+      if (typeof n !== 'number' || !d) continue;
+      if (typeof d !== 'number') continue;
+      const dc = XLSX.SSF.parse_date_code(d); if (!dc || !dc.y) continue;
+      const iso = dc.y + '-' + String(dc.m).padStart(2, '0') + '-' + String(dc.d).padStart(2, '0');
+      const base = { date: iso, who: PEOPLE.includes(String(who).trim()) ? String(who).trim() : 'Совместный', source: String(src || 'Другое').trim(), detail: String(det || '').trim(), hasReceipt: false, by: 'импорт' };
+      let e;
+      if (Number(rub) > 0 && Number(eq) > 0) e = { ...base, amount: Number(rub), currency: 'RUB', usd: Math.round(Number(eq) * 100) / 100, rate: { USD: Number(rub) / Number(eq), CNY: null, date: iso, from: 'таблица' } };
+      else if (Number(usd) > 0) e = { ...base, amount: Number(usd), currency: 'USD', usd: Number(usd), rate: null };
+      else if (Number(rub) > 0) { const rt = await getRates(iso); e = { ...base, amount: Number(rub), currency: 'RUB', usd: Math.round(Number(rub) / rt.USD * 100) / 100, rate: rt }; }
+      else continue;
+      e.id = 'xlsx-' + dc.y + '-' + n;
+      out.push(e);
+    }
+    if (!out.length) { toast('В таблице не нашлось записей', 4000); return; }
+    const total = out.reduce((t, e) => t + e.usd, 0);
+    if (!window.confirm(`Найдено ${out.length} записей на $ ${fmt(total)}. Загрузить? Повторная загрузка той же таблицы не создаст дублей.`)) return;
+    await store.putMany(out);
+    toast(`Загружено ${out.length} записей`, 3000);
+  } catch (e) { toast('Не удалось прочитать таблицу: ' + (e.message || e), 5000); }
+}
+
 // ---------- events ----------
 document.addEventListener('click', async (ev) => {
   const t = ev.target.closest('button, [data-month]'); if (!t || !st.user) return;
@@ -361,6 +396,7 @@ document.addEventListener('change', async (ev) => {
   else if (t.dataset.year !== undefined) { st.year = Number(t.value); render(); }
   else if (t.dataset.listyear !== undefined) { st.listYear = Number(t.value); render(); }
   else if (t.dataset.listmonth !== undefined) { st.listMonth = t.value === '' ? null : Number(t.value); render(); }
+  else if (t.dataset.import !== undefined && t.files[0]) { importExcel(t.files[0]); t.value = ''; }
   else if (t.dataset.file !== undefined && t.files[0]) {
     try { toast('Обрабатываю файл…', 1500); st.form.receipt = await prepareReceipt(t.files[0]); st.form.receiptRemoved = false; render(); }
     catch (e) { toast(e.message, 4000); }
