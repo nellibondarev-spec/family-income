@@ -150,6 +150,23 @@ const yearOf = (e) => Number(e.date.slice(0, 4));
 const monthOf = (e) => Number(e.date.slice(5, 7)) - 1;
 const goalFor = (y) => Number(st.goals[y]) || DEFAULT_GOAL;
 const sum = (arr) => arr.reduce((t, e) => t + (Number(e.usd) || 0), 0);
+// Сумма в рублях: рублёвые доходы как есть, остальные по курсу ЦБ на дату дохода.
+const rubPending = new Set(); const rubFailed = new Set();
+function rubOf(e) {
+  if (e.currency === 'RUB') return Number(e.amount) || 0;
+  const r = e.rate && e.rate.USD ? e.rate : rateMem[e.date];
+  if (r && r.USD) return (Number(e.usd) || 0) * r.USD;
+  if (!rubFailed.has(e.date)) rubPending.add(e.date); return null;
+}
+function rubSum(arr) { let t = 0, missing = 0; arr.forEach((e) => { const v = rubOf(e); if (v === null) missing++; else t += v; }); return { t, missing }; }
+let rubLoading = false;
+async function fillRates() {
+  if (rubLoading || !rubPending.size) return; rubLoading = true;
+  const dates = [...rubPending]; rubPending.clear();
+  for (const d of dates) { try { const r = await getRates(d); rateMem[d] = r; } catch (e) { rubFailed.add(d); } }
+  localStorage.setItem('rates', JSON.stringify(rateMem));
+  rubLoading = false; if (st.view !== 'form') render();
+}
 function years() { const s = new Set(st.entries.map(yearOf)); s.add(new Date().getFullYear()); s.add(new Date().getFullYear() + 1); return [...s].sort(); }
 function sortedEntries(list) { return list.slice().sort((a, b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id))); }
 
@@ -167,6 +184,7 @@ function renderHome() {
   const y = st.year;
   const ye = st.entries.filter((e) => yearOf(e) === y);
   const total = sum(ye), goal = goalFor(y), pct = goal ? total / goal : 0;
+  const rub = rubSum(ye); if (rub.missing) setTimeout(fillRates, 0);
   const C = 2 * Math.PI * 80;
   const byP = PEOPLE.map((p) => sum(ye.filter((e) => e.who === p)));
   const recent = sortedEntries(st.entries).slice(0, 5);
@@ -179,8 +197,9 @@ function renderHome() {
         <circle cx="100" cy="100" r="80" fill="none" stroke="#E6E9F0" stroke-width="18"/>
         ${pct > 0 ? `<circle cx="100" cy="100" r="80" fill="none" stroke="#24418F" stroke-width="18" stroke-linecap="round" stroke-dasharray="${(C * Math.min(pct, 1)).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 100 100)"/>` : ''}</svg>
         <div class="c"><div class="num" style="font-size:34px">${Math.round(pct * 100)}%</div><div class="muted">выполнено</div></div></div>
-      <div class="grid2"><div class="stat"><div class="muted" style="font-size:12px">Заработано</div><div class="num">$ ${fmt(total)}</div></div>
-        <div class="stat"><div class="muted" style="font-size:12px">Осталось</div><div class="num">$ ${fmt(Math.max(0, goal - total))}</div></div></div>
+      <div class="grid2"><div class="stat"><div class="muted" style="font-size:12px">Заработано в долларах</div><div class="num">$ ${fmt(total)}</div></div>
+        <div class="stat"><div class="muted" style="font-size:12px">Заработано в рублях</div><div class="num">${rub.missing && !rub.t ? 'считаю…' : (rub.missing ? '≈ ' : '') + fmt(rub.t) + ' ₽'}</div></div></div>
+      <div class="stat"><div class="muted" style="font-size:12px">Осталось до цели</div><div class="num">$ ${fmt(Math.max(0, goal - total))}</div></div>
     </div>
     <div class="grid3">${PEOPLE.map((p, i) => `<div class="person"><div class="dot" style="background:${COLORS[p]}"></div><div class="muted" style="font-size:12px">${p}</div><div class="num" style="font-size:15px">$ ${fmt(byP[i])}</div></div>`).join('')}</div>
     <div class="card" style="padding:8px 16px">
@@ -312,10 +331,11 @@ async function saveForm() {
   if (!amt) return toast('Введите сумму');
   if (!f.source.trim()) return toast('Укажите источник');
   if (f.currency !== 'USD' && !f.rate) return toast('Нет курса ЦБ, попробуйте ещё раз через минуту');
+  const keepRate = f.rate ? { USD: f.rate.USD, CNY: f.rate.CNY, date: f.rate.date || f.date } : null;
   f.saving = true; render();
   const rec = {
     date: f.date, amount: amt, currency: f.currency, who: f.who, source: f.source.trim(), detail: (f.detail || '').trim(),
-    rate: f.currency === 'USD' ? null : { USD: f.rate.USD, CNY: f.rate.CNY, date: f.rate.date || f.date },
+    rate: keepRate,
     usd: Math.round(toUSD(amt, f.currency, f.rate) * 100) / 100,
     hasReceipt: !!f.receipt || (!!f.hasReceipt && !f.receiptRemoved), by: st.user.name
   };
@@ -391,7 +411,7 @@ document.addEventListener('input', (ev) => {
 });
 document.addEventListener('change', async (ev) => {
   const t = ev.target;
-  if (t.dataset.f === 'date' && st.form) { st.form.date = t.value || todayISO(); render(); if (st.form.currency !== 'USD') loadRate(); }
+  if (t.dataset.f === 'date' && st.form) { st.form.date = t.value || todayISO(); render(); loadRate(); }
   else if (t.dataset.f === 'source' && st.form) render();
   else if (t.dataset.year !== undefined) { st.year = Number(t.value); render(); }
   else if (t.dataset.listyear !== undefined) { st.listYear = Number(t.value); render(); }
